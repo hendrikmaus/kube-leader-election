@@ -102,12 +102,22 @@ impl LeaseLock {
         return match self.lease_api.get(&self.params.lease_name).await {
             Ok(l) => {
                 if self.are_we_leading(&l)? {
-                    let lease = self.renew_lease().await?;
+                    let lease = match self.renew_lease(&l).await {
+                        Err(Error::RenewLease(e)) if is_conflict(&e) => {
+                            return self.lost_race().await
+                        }
+                        res => res?,
+                    };
                     log::debug!("successfully renewed lease {}", l.name_any());
 
                     Ok(LeaseLockResult::Acquired(lease))
                 } else if self.has_lease_expired(&l)? {
-                    let lease = self.acquire_lease(&l).await?;
+                    let lease = match self.acquire_lease(&l).await {
+                        Err(Error::AcquireLease(e)) if is_conflict(&e) => {
+                            return self.lost_race().await
+                        }
+                        res => res?,
+                    };
                     log::info!("successfully acquired lease {}", lease.name_any());
 
                     Ok(LeaseLockResult::Acquired(lease))
@@ -134,13 +144,32 @@ impl LeaseLock {
                     return Err(Error::ApiError { response: api_err });
                 }
 
-                let lease = self.create_lease().await?;
+                let lease = match self.create_lease().await {
+                    Err(Error::CreateLease(e)) if is_conflict(&e) => return self.lost_race().await,
+                    res => res?,
+                };
                 log::info!("successfully acquired lease {}", lease.name_any());
 
                 Ok(LeaseLockResult::Acquired(lease))
             }
             Err(e) => Err(e.into()),
         };
+    }
+
+    /// Another candidate changed the Lease between our read and our write, so we did not get it.
+    /// Report the Lease as it is now.
+    async fn lost_race(&self) -> Result<LeaseLockResult, Error> {
+        let lease = self
+            .lease_api
+            .get(&self.params.lease_name)
+            .await
+            .map_err(Error::GetLease)?;
+        log::info!(
+            "lease {} was changed by another candidate",
+            lease.name_any()
+        );
+
+        Ok(LeaseLockResult::NotAcquired(lease))
     }
 
     /// Helper to determine if the current lease identity has leadership
@@ -222,10 +251,15 @@ impl LeaseLock {
                 key: "spec.leaseTransitions".to_string(),
             })?;
 
+        // The resourceVersion makes the patch conditional: it fails with 409 Conflict if
+        // another candidate wrote the Lease after we read it.
         let patch = json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
-            "metadata": { "name": &self.params.lease_name },
+            "metadata": {
+                "name": &self.params.lease_name,
+                "resourceVersion": lease.resource_version(),
+            },
             "spec": {
                 "acquireTime": now.as_str(),
                 "renewTime": now.as_str(),
@@ -246,12 +280,15 @@ impl LeaseLock {
             .map_err(Error::AcquireLease)
     }
 
-    /// Renew the `Lease` resource
-    async fn renew_lease(&self) -> Result<Lease, Error> {
+    /// Renew the `Lease` resource, unless it changed since we read it
+    async fn renew_lease(&self, lease: &Lease) -> Result<Lease, Error> {
         let patch = json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
-            "metadata": { "name": &self.params.lease_name },
+            "metadata": {
+                "name": &self.params.lease_name,
+                "resourceVersion": lease.resource_version(),
+            },
             "spec": {
                 "renewTime": format_timestamp(jiff::Timestamp::now()),
                 "leaseDurationSeconds": self.params.lease_ttl.as_secs(),
@@ -291,10 +328,14 @@ impl LeaseLock {
         }
 
         let now = format_timestamp(jiff::Timestamp::now());
+        // Do not release a Lease that another candidate has taken since we read it.
         let patch = json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
-            "metadata": { "name": &self.params.lease_name },
+            "metadata": {
+                "name": &self.params.lease_name,
+                "resourceVersion": lease.resource_version(),
+            },
             "spec": {
                 "acquireTime": now.as_str(),
                 "renewTime": now.as_str(),
@@ -317,6 +358,11 @@ impl LeaseLock {
 
         Ok(())
     }
+}
+
+/// The API server rejected a write because the object changed since it was read
+fn is_conflict(e: &kube::Error) -> bool {
+    matches!(e, kube::Error::Api(status) if status.code == 409)
 }
 
 #[cfg(test)]
