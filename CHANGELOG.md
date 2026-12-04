@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.2](https://github.com/hendrikmaus/kube-leader-election/compare/v0.45.1...v0.45.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* make lease writes conditional on the resourceVersion read ([#126](https://github.com/hendrikmaus/kube-leader-election/issues/126)) ([67d2f18](https://github.com/hendrikmaus/kube-leader-election/commit/67d2f18755d12ffdadd6d99fc1a9feb2f15902f7))
+
 ## [0.45.1](https://github.com/hendrikmaus/kube-leader-election/compare/v0.45.0...v0.45.1) (2026-11-15)
 
 
